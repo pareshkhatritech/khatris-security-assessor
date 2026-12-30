@@ -1,0 +1,156 @@
+import shutil
+import subprocess
+from urllib.parse import urlsplit
+
+from target_validator import validate_target, TargetValidationError
+from network_scanner import resolve_public_target, ScanError
+
+
+class WebAssessmentError(RuntimeError):
+    """Raised when website assessment cannot safely proceed."""
+
+
+def prepare_url(raw_url):
+    """Validate an HTTP(S) target and reject non-public destinations."""
+    try:
+        result = validate_target(raw_url)
+    except TargetValidationError as exc:
+        raise WebAssessmentError(str(exc)) from exc
+
+    if result["mode"] != "web":
+        raise WebAssessmentError(
+            "Enter a complete URL beginning with http:// or https://."
+        )
+
+    hostname = result["hostname"]
+
+    try:
+        resolve_public_target(hostname)
+    except ScanError as exc:
+        raise WebAssessmentError(str(exc)) from exc
+
+    # Preserve the supplied URL path and port for web tools.
+    parsed = urlsplit(result["target"])
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc
+
+    if not netloc:
+        raise WebAssessmentError("The URL has no valid network location.")
+
+    return {
+        "url": f"{scheme}://{netloc}{parsed.path or '/'}"
+               + (f"?{parsed.query}" if parsed.query else ""),
+        "hostname": hostname,
+        "scheme": scheme,
+        "port": result["port"] or (443 if scheme == "https" else 80),
+    }
+
+
+def run_tool(name, command, timeout=180):
+    """Run one tool and capture its output without opening a shell."""
+    if not shutil.which(command[0]):
+        return {
+            "tool": name,
+            "status": "unavailable",
+            "output": f"Required command not found: {command[0]}",
+        }
+
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "tool": name,
+            "status": "timeout",
+            "output": f"Tool exceeded the {timeout}-second timeout.",
+        }
+    except OSError as exc:
+        return {
+            "tool": name,
+            "status": "error",
+            "output": str(exc),
+        }
+
+    output = "\n".join(
+        part.strip()
+        for part in (completed.stdout, completed.stderr)
+        if part and part.strip()
+    )
+
+    return {
+        "tool": name,
+        "status": "completed" if completed.returncode == 0 else "error",
+        "returncode": completed.returncode,
+        "output": output[:30000] or "(No output)",
+    }
+
+
+def assess_website(raw_url, include_nikto=False, include_nuclei=False):
+    """
+    Run a sequential website assessment against an authorized public target.
+
+    Nikto and Nuclei checks are opt-in because they generate additional
+    requests. Nuclei is limited to selected misconfiguration-related tags.
+    """
+    target = prepare_url(raw_url)
+    url = target["url"]
+    results = []
+
+    # Technology fingerprinting.
+    results.append(run_tool(
+        "WhatWeb",
+        ["whatweb", "--color=never", url],
+        timeout=90,
+    ))
+
+    # TLS assessment only applies to HTTPS.
+    if target["scheme"] == "https":
+        tls_target = target["hostname"]
+        if target["port"] != 443:
+            tls_target += f":{target['port']}"
+
+        results.append(run_tool(
+            "testssl.sh",
+            ["testssl", "--fast", "--warnings", "batch", tls_target],
+            timeout=300,
+        ))
+
+    if include_nikto:
+        results.append(run_tool(
+            "Nikto",
+            [
+                "nikto",
+                "-host", url,
+                "-nointeractive",
+                "-maxtime", "180s",
+            ],
+            timeout=210,
+        ))
+
+    if include_nuclei:
+        results.append(run_tool(
+            "Nuclei",
+            [
+                "nuclei",
+                "-u", url,
+                "-tags", "misconfig,headers,ssl",
+                "-severity", "info,low,medium,high,critical",
+                "-rate-limit", "5",
+                "-retries", "1",
+                "-timeout", "5",
+                "-no-interactsh",
+                "-jsonl",
+            ],
+            timeout=300,
+        ))
+
+    return {
+        "target": url,
+        "hostname": target["hostname"],
+        "results": results,
+    }

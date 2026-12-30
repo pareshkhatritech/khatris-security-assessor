@@ -1,0 +1,3 @@
+# Install inside the project's virtual environment.
+# Includes Qt widgets and Qt WebEngine for the embedded browser.
+PySide6>=6.8

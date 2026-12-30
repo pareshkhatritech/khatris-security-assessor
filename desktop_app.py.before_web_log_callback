@@ -1,0 +1,463 @@
+import queue
+import threading
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from target_validator import validate_target, TargetValidationError
+from network_scanner import scan_tcp_services, ScanError
+from web_assessor import assess_website, WebAssessmentError
+from target_info import get_target_details
+
+
+class SecurityAssessor:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Khatri's Security Assessor")
+        self.root.geometry("1000x700")
+        self.root.minsize(760, 540)
+
+        self.target = tk.StringVar()
+        self.authorized = tk.BooleanVar(value=False)
+        self.use_nikto = tk.BooleanVar(value=False)
+        self.use_nuclei = tk.BooleanVar(value=False)
+
+        self.events = queue.Queue()
+        self.scanning = False
+
+        self.build_interface()
+        self.root.after(100, self.process_events)
+
+    def build_interface(self):
+        container = ttk.Frame(self.root, padding=18)
+        container.pack(fill="both", expand=True)
+
+        ttk.Label(
+            container,
+            text="Khatri's Security Assessor",
+            font=("Sans", 20, "bold"),
+        ).pack(anchor="w")
+
+        ttk.Label(
+            container,
+            text="Desktop network and website security assessment",
+        ).pack(anchor="w", pady=(4, 14))
+
+        ttk.Label(
+            container,
+            text="Target URL, hostname, or IPv4 address:",
+        ).pack(anchor="w")
+
+        ttk.Entry(
+            container,
+            textvariable=self.target,
+        ).pack(fill="x", pady=6)
+
+        ttk.Checkbutton(
+            container,
+            text="I own this target or have explicit permission to assess it",
+            variable=self.authorized,
+        ).pack(anchor="w", pady=6)
+
+        options = ttk.LabelFrame(
+            container,
+            text="Optional website checks",
+            padding=8,
+        )
+        options.pack(fill="x", pady=8)
+
+        ttk.Checkbutton(
+            options,
+            text="Nikto — additional web server checks",
+            variable=self.use_nikto,
+        ).pack(anchor="w")
+
+        ttk.Checkbutton(
+            options,
+            text="Nuclei — selected vulnerability and misconfiguration templates",
+            variable=self.use_nuclei,
+        ).pack(anchor="w")
+
+        buttons = ttk.Frame(container)
+        buttons.pack(fill="x", pady=8)
+
+        self.validate_button = ttk.Button(
+            buttons,
+            text="Validate Target",
+            command=self.validate,
+        )
+        self.validate_button.pack(side="left", padx=(0, 6))
+
+        self.network_button = ttk.Button(
+            buttons,
+            text="Scan TCP Services",
+            command=self.start_network_scan,
+        )
+        self.network_button.pack(side="left", padx=6)
+
+        self.web_button = ttk.Button(
+            buttons,
+            text="Website Assessment",
+            command=self.start_web_scan,
+        )
+        self.web_button.pack(side="left", padx=6)
+
+        self.clear_button = ttk.Button(
+            buttons,
+            text="Clear Results",
+            command=self.clear_results,
+        )
+        self.clear_button.pack(side="left", padx=6)
+
+        self.status = tk.StringVar(value="Ready")
+        ttk.Label(
+            container,
+            textvariable=self.status,
+        ).pack(anchor="w", pady=4)
+
+        # Separate tabs for assessment findings and tool execution details.
+        self.notebook = ttk.Notebook(container)
+        self.notebook.pack(fill="both", expand=True, pady=(8, 0))
+
+        results_tab = ttk.Frame(self.notebook)
+        log_tab = ttk.Frame(self.notebook)
+
+        self.notebook.add(results_tab, text="Assessment Results")
+        self.notebook.add(log_tab, text="Execution Log")
+
+        self.results = tk.Text(
+            results_tab,
+            height=20,
+            wrap="word",
+            state="disabled",
+        )
+        results_scroll = ttk.Scrollbar(
+            results_tab, orient="vertical", command=self.results.yview
+        )
+        self.results.configure(yscrollcommand=results_scroll.set)
+        results_scroll.pack(side="right", fill="y")
+        self.results.pack(side="left", fill="both", expand=True)
+
+        self.execution_log = tk.Text(
+            log_tab,
+            height=20,
+            wrap="word",
+            state="disabled",
+        )
+        log_scroll = ttk.Scrollbar(
+            log_tab, orient="vertical", command=self.execution_log.yview
+        )
+        self.execution_log.configure(yscrollcommand=log_scroll.set)
+        log_scroll.pack(side="right", fill="y")
+        self.execution_log.pack(side="left", fill="both", expand=True)
+
+        self.write_result(
+            "Application ready.\n\n"
+            "1. Enter a target you are authorized to assess.\n"
+            "2. Confirm authorization.\n"
+            "3. Validate the target.\n"
+            "4. Choose a network scan or website assessment.\n\n"
+            "Website checks run sequentially. Nikto and Nuclei "
+            "are optional and may generate additional requests.\n"
+            "This application does not automatically exploit findings."
+        )
+
+    def write_result(self, text):
+        """Append to the session report instead of replacing earlier results."""
+        self.results.configure(state="normal")
+        self.results.insert("end", text.rstrip() + "\\n\\n")
+        self.results.see("end")
+        self.results.configure(state="disabled")
+
+    def write_execution_log(self, text):
+        """Append text to the read-only execution log."""
+        self.execution_log.configure(state="normal")
+        self.execution_log.insert("end", text.rstrip() + "\\n\\n")
+        self.execution_log.see("end")
+        self.execution_log.configure(state="disabled")
+
+    def clear_results(self):
+        """Clear the session report."""
+        if self.scanning:
+            return
+
+        self.results.configure(state="normal")
+        self.results.delete("1.0", "end")
+        self.results.configure(state="disabled")
+        self.status.set("Report cleared")
+
+    def check_authorization(self):
+        if not self.authorized.get():
+            messagebox.showwarning(
+                "Authorization required",
+                "Confirm that you own the target or have explicit permission.",
+            )
+            return False
+        return True
+
+    def validate(self):
+        if self.scanning:
+            return
+
+        if not self.check_authorization():
+            return
+
+        raw_target = self.target.get().strip()
+
+        try:
+            result = validate_target(raw_target)
+            details = get_target_details(raw_target)
+        except (TargetValidationError, ValueError) as exc:
+            self.write_result(
+                "TARGET VALIDATION FAILED\\n"
+                f"Input: {raw_target}\\n"
+                f"Reason: {exc}"
+            )
+            self.status.set("Target rejected")
+            return
+        except Exception as exc:
+            self.write_result(
+                "TARGET DETAILS LOOKUP FAILED\\n"
+                f"Input: {raw_target}\\n"
+                f"Details lookup error: {type(exc).__name__}: {exc}"
+            )
+            self.status.set("Details lookup failed")
+            return
+
+        self.write_result(
+            "=" * 64 + "\\n"
+            "TARGET VALIDATION REPORT\\n"
+            f"Hostname: {result['hostname']}\\n"
+            f"Type: {result['type']}\\n"
+            f"Mode: {result['mode']}\\n"
+            f"Scheme: {result['scheme'] or 'not supplied'}\\n"
+            f"Port: {result['port'] or 'default / not specified'}\\n"
+            + "=" * 64 + "\\n"
+            + details
+        )
+        self.status.set("Target details appended to report")
+
+    def set_busy(self, busy):
+        """Disable scan controls while a scan is running."""
+        self.scanning = busy
+        state = "disabled" if busy else "normal"
+
+        for button in (
+            self.validate_button,
+            self.network_button,
+            self.web_button,
+            self.clear_button,
+        ):
+            button.configure(state=state)
+
+    def start_network_scan(self):
+        if self.scanning or not self.check_authorization():
+            return
+
+        try:
+            result = validate_target(self.target.get())
+        except TargetValidationError as exc:
+            self.write_result(f"TARGET REJECTED\n\nReason: {exc}")
+            self.status.set("Target rejected")
+            return
+
+        if result["mode"] != "network":
+            messagebox.showinfo(
+                "Enter a hostname or IP",
+                "For a TCP scan, enter a bare hostname or IPv4 address.",
+            )
+            return
+
+        hostname = result["hostname"]
+
+        if not messagebox.askyesno(
+            "Confirm network scan",
+            f"Scan the top 20 TCP ports on {hostname}?\n\n"
+            "Proceed only if you are authorized to assess this host.",
+        ):
+            return
+
+        self.set_busy(True)
+        self.status.set("Network scan running…")
+        self.write_result(f"Starting TCP service scan for {hostname}…")
+
+        threading.Thread(
+            target=self.network_worker,
+            args=(hostname,),
+            daemon=True,
+        ).start()
+
+    def network_worker(self, hostname):
+        try:
+            result = scan_tcp_services(hostname)
+            self.events.put(("network_success", result))
+        except ScanError as exc:
+            self.events.put(("error", str(exc)))
+        except Exception as exc:
+            self.events.put((
+                "error",
+                f"Unexpected error: {type(exc).__name__}: {exc}",
+            ))
+
+    def start_web_scan(self):
+        if self.scanning or not self.check_authorization():
+            return
+
+        try:
+            result = validate_target(self.target.get())
+        except TargetValidationError as exc:
+            self.write_result(f"TARGET REJECTED\n\nReason: {exc}")
+            self.status.set("Target rejected")
+            return
+
+        if result["mode"] != "web":
+            messagebox.showinfo(
+                "Enter a website URL",
+                "Enter a complete HTTP or HTTPS URL, for example "
+                "https://your-authorized-test-site.example/",
+            )
+            return
+
+        target = self.target.get().strip()
+        optional = []
+
+        if self.use_nikto.get():
+            optional.append("Nikto")
+        if self.use_nuclei.get():
+            optional.append("Nuclei")
+
+        optional_text = (
+            ", ".join(optional) if optional else "no optional active checks"
+        )
+
+        if not messagebox.askyesno(
+            "Confirm website assessment",
+            f"Assess this URL?\n\n{target}\n\n"
+            f"Optional checks: {optional_text}\n\n"
+            "Only proceed if this target is explicitly authorized. "
+            "The checks may send requests to the website.",
+        ):
+            return
+
+        self.set_busy(True)
+        self.status.set("Website assessment running…")
+        self.write_result(
+            f"Starting website assessment for {target}\n"
+            "Tools will run sequentially. Please wait…"
+        )
+
+        threading.Thread(
+            target=self.web_worker,
+            args=(
+                target,
+                self.use_nikto.get(),
+                self.use_nuclei.get(),
+            ),
+            daemon=True,
+        ).start()
+
+    def web_worker(self, target, use_nikto, use_nuclei):
+        try:
+            result = assess_website(
+                target,
+                include_nikto=use_nikto,
+                include_nuclei=use_nuclei,
+            )
+            self.events.put(("web_success", result))
+        except (WebAssessmentError, TargetValidationError, ScanError) as exc:
+            self.events.put(("error", str(exc)))
+        except Exception as exc:
+            self.events.put((
+                "error",
+                f"Unexpected error: {type(exc).__name__}: {exc}",
+            ))
+
+    def process_events(self):
+        try:
+            while True:
+                event, payload = self.events.get_nowait()
+
+                if event == "error":
+                    self.set_busy(False)
+                    self.status.set("Assessment failed or blocked")
+                    self.write_result(
+                        "ASSESSMENT FAILED OR BLOCKED\n\n" + payload
+                    )
+                    continue
+
+                if event == "network_success":
+                    self.set_busy(False)
+                    lines = [
+                        "NETWORK SCAN COMPLETED",
+                        "",
+                        f"Validated target IP: {payload['target_ip']}",
+                        "",
+                        "Open TCP ports:",
+                    ]
+
+                    ports = payload["open_ports"]
+                    if not ports:
+                        lines.append("No open ports were reported.")
+                    else:
+                        for item in ports:
+                            detail = " ".join(
+                                part for part in (
+                                    item["product"], item["version"]
+                                ) if part
+                            )
+                            lines.append(
+                                f"{item['port']}/{item['protocol']} — "
+                                f"{item['service']} {detail}".rstrip()
+                            )
+
+                    lines.append(
+                        "\nThis is a limited port scan, not a complete "
+                        "vulnerability assessment."
+                    )
+                    self.write_result("\n".join(lines))
+                    self.status.set("Network scan completed")
+                    continue
+
+                if event == "web_success":
+                    self.set_busy(False)
+                    lines = [
+                        "WEBSITE ASSESSMENT RESULTS",
+                        "",
+                        f"Target: {payload['target']}",
+                        f"Hostname: {payload['hostname']}",
+                        "",
+                        "Tool results:",
+                    ]
+
+                    for item in payload["results"]:
+                        lines.extend([
+                            "",
+                            "=" * 60,
+                            f"Tool: {item['tool']}",
+                            f"Status: {item['status']}",
+                            "=" * 60,
+                            item.get("output", "(No output)"),
+                        ])
+
+                    lines.extend([
+                        "",
+                        "IMPORTANT:",
+                        "A completed tool run does not mean the site is "
+                        "secure. Findings require review, and tool errors "
+                        "or timeouts mean that checks may be incomplete.",
+                    ])
+                    self.write_result("\n".join(lines))
+                    self.status.set("Website assessment finished")
+        except queue.Empty:
+            pass
+
+        self.root.after(100, self.process_events)
+
+
+def main():
+    root = tk.Tk()
+    SecurityAssessor(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

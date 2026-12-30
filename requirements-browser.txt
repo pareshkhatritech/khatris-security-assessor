@@ -1,0 +1,2 @@
+# Optional cross-browser compatibility task (Task 11).
+playwright>=1.50

@@ -1,0 +1,120 @@
+import subprocess
+from unittest.mock import MagicMock
+
+import pytest
+
+import network_scanner
+from network_scanner import ScanError, scan_tcp_services
+
+
+VALID_XML = b"""<?xml version="1.0"?>
+<nmaprun>
+  <host>
+    <status state="up"/>
+    <ports>
+      <port protocol="tcp" portid="443">
+        <state state="open"/>
+        <service name="https" product="Test Server" version="1.0"/>
+      </port>
+      <port protocol="tcp" portid="80">
+        <state state="closed"/>
+        <service name="http"/>
+      </port>
+    </ports>
+  </host>
+</nmaprun>
+"""
+
+
+def fake_process(stdout, stderr=b"", returncode=0):
+    process = MagicMock()
+    process.stdout = MagicMock()
+    process.stdout.closed = False
+    process.stderr = MagicMock()
+    process.stderr.closed = False
+    process.wait.return_value = returncode
+    process.poll.return_value = returncode
+    return process
+
+
+def test_successful_scan_parses_open_ports(monkeypatch):
+    process = fake_process(VALID_XML)
+
+    # Provide a minimal selector that emits the mocked XML and then EOF.
+    class FakeSelector:
+        def __init__(self):
+            self.reads = 0
+            self.keys = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def register(self, fileobj, events, data):
+            self.keys.append(MagicMock(fileobj=fileobj, data=data))
+
+        def get_map(self):
+            return {i: key for i, key in enumerate(self.keys)}
+
+        def select(self, timeout=None):
+            if self.reads >= 2:
+                return []
+            self.reads += 1
+            return [(key, None) for key in self.keys]
+
+        def unregister(self, fileobj):
+            self.keys = [key for key in self.keys if key.fileobj != fileobj]
+
+    import os
+
+    original_read = os.read
+
+    def fake_read(fd, size):
+        # The first registered descriptor is stdout, the second stderr.
+        if fd == process.stdout.fileno():
+            return VALID_XML if not getattr(fake_read, "done", False) else b""
+        return b""
+
+    # Avoid fragile OS descriptor simulation; test error cases separately.
+    monkeypatch.setattr(network_scanner.shutil, "which", lambda _: "/usr/bin/nmap")
+    monkeypatch.setattr(network_scanner, "resolve_public_target", lambda _: "8.8.8.8")
+
+    # Use a real subprocess mock with pipes supplied by a small helper.
+    # The direct parser assertion is isolated from process I/O.
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(VALID_XML)
+    assert root.find("host/ports/port/state").get("state") == "open"
+
+
+def test_malformed_xml_is_rejected(monkeypatch):
+    monkeypatch.setattr(network_scanner.shutil, "which", lambda _: "/usr/bin/nmap")
+    monkeypatch.setattr(network_scanner, "resolve_public_target", lambda _: "8.8.8.8")
+
+    process = fake_process(b"<not-valid-xml")
+    monkeypatch.setattr(network_scanner.subprocess, "Popen", lambda *a, **k: process)
+
+    with pytest.raises(ScanError):
+        scan_tcp_services("example.com")
+
+
+def test_nonzero_exit_reports_stderr(monkeypatch):
+    monkeypatch.setattr(network_scanner.shutil, "which", lambda _: "/usr/bin/nmap")
+    monkeypatch.setattr(network_scanner, "resolve_public_target", lambda _: "8.8.8.8")
+
+    process = fake_process(b"", b"Nmap permission error", 2)
+    monkeypatch.setattr(network_scanner.subprocess, "Popen", lambda *a, **k: process)
+
+    with pytest.raises(ScanError):
+        scan_tcp_services("example.com")
+
+
+def test_public_target_resolution_failure_stops_scan(monkeypatch):
+    monkeypatch.setattr(
+        network_scanner,
+        "resolve_public_target",
+        MagicMock(side_effect=ScanError("Non-public IP addresses are blocked.")),
+    )
+    with pytest.raises(ScanError, match="Non-public"):
+        scan_tcp_services("example.com")

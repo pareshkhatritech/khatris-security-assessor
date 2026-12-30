@@ -1,0 +1,77 @@
+# Khatri's Security Assessor — numbered test plan build
+
+This build introduces a Qt desktop UI with an embedded Chromium-based browser, browser interaction recording, a numbered 14-task plan, independently runnable tasks, sequential full-plan execution, manual result recording, and JSON/HTML report export. Existing scanner modules are retained.
+
+## Install on Kali Linux
+
+From the project directory:
+
+```bash
+# Keep using the existing virtual environment.
+source .venv/bin/activate
+python -m pip install -r requirements-desktop.txt
+```
+
+If PySide6 installation fails because the Python version has no compatible wheel, use a Python version supported by the available PySide6 release in a separate virtual environment. Do not remove the existing environment until the Qt app starts successfully.
+
+Launch:
+
+```bash
+./run_assessor.sh
+# or, with the virtual environment activated:
+python desktop_app.py
+```
+
+The original Tkinter UI is retained as `desktop_app_tkinter_legacy.py` for rollback.
+
+## Optional cross-browser testing
+
+Task 11 uses Playwright. Install it only if you want that task:
+
+```bash
+python -m pip install -r requirements-browser.txt
+python -m playwright install chromium firefox webkit
+```
+
+Browser binaries take additional disk space. If an engine is not installed, Task 11 reports `PARTIAL` or `BLOCKED` instead of claiming cross-browser coverage.
+
+## Task map
+
+1. Target and authorization validation
+2. Browser functional smoke test and action recorder
+3. Website technology discovery (WhatWeb; HTTPX/WAFW00F optional)
+4. Network service scan (Nmap top 20 TCP ports)
+5. TLS/HTTPS (testssl.sh; SSLScan optional)
+6. DNS configuration (DNSRecon; SPF/DMARC TXT follow-up if `dig` exists)
+7. Web security workflow (selected ZAP, Nikto, Nuclei, WAFW00F, HTTPX, SSLScan)
+8. Authentication and authorization (manual checklist; record a manual result)
+9. Source/dependency checks (Trivy and Gitleaks if installed; choose a local source directory)
+10. Single-request performance baseline (not a load test)
+11. Browser compatibility smoke test (optional Playwright Chromium/Firefox/WebKit)
+12. Accessibility DOM smoke audit in the embedded browser
+13. Database/data integrity (manual checklist requiring application/database access)
+14. Deployment headers and manual release-readiness checklist
+
+Each task can be selected and run directly when its own prerequisites are met. `Run Full Plan` executes tasks sequentially; missing prerequisites are marked `BLOCKED` or `SKIPPED`, and later tasks continue. To keep memory use predictable, only one task runs at a time.
+
+## Status meanings
+
+- `PASS`: the defined check completed and met its current criteria.
+- `FAIL`: the check completed and reported a criterion that was not met; this is not always proof of exploitability.
+- `PARTIAL`: some checks completed, but one or more did not.
+- `SKIPPED`: intentionally not run.
+- `BLOCKED`: a prerequisite was missing.
+- `ERROR`: execution failed.
+- `TIMEOUT`: a tool exceeded its time limit.
+- `NOT RUN` / `RUNNING`: task lifecycle states.
+
+A zero exit code is not by itself a security pass. Review tool output and evidence. The browser recorder stores click labels, URLs, form field names/types and JavaScript errors, but not form values or passwords. The embedded browser uses a session-only profile; cookies/cache are not intended to persist after the app closes.
+
+## Important limitations
+
+- Only run checks on systems you own or are explicitly authorized to assess. Nmap, ZAP, Nikto and Nuclei can send requests to the target.
+- Current network scanner is limited to the top 20 TCP ports and public IPv4 scope.
+- The embedded browser functional and accessibility checks are DOM-based smoke checks. They do not prove full functionality, WCAG conformance, color contrast or keyboard usability. Task 11 is a separate, optional Playwright cross-browser smoke test and requires its browser engines.
+- Task 10 sends one request only; it is not a load test. Run k6/Locust/JMeter separately against a staging system with an agreed traffic profile.
+- Database migrations, authenticated role testing, backup restoration, rollback, and production-secret checks require access or operator evidence; these are not fully automatable from a public URL alone.
+- `requirements-desktop.txt` is separate so existing scanner/test dependencies remain unchanged until the Qt app can be installed and launched.

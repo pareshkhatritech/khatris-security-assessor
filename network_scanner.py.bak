@@ -1,0 +1,145 @@
+import ipaddress
+import shutil
+import socket
+import subprocess
+import xml.etree.ElementTree as ET
+
+
+class ScanError(RuntimeError):
+    """Raised when a network scan cannot safely run."""
+
+
+def resolve_public_target(hostname):
+    """
+    Resolve a target and return one validated public IPv4 address.
+    Reject private, reserved, and non-global destinations.
+    """
+    hostname = hostname.strip().rstrip(".").lower()
+
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        address = None
+
+    if address is not None:
+        if not isinstance(address, ipaddress.IPv4Address):
+            raise ScanError("This initial scanner supports IPv4 only.")
+        if not address.is_global:
+            raise ScanError("Non-public IP addresses are blocked.")
+        return str(address)
+
+    if not hostname or "/" in hostname or ":" in hostname:
+        raise ScanError("Enter a valid hostname or IPv4 address.")
+
+    try:
+        answers = socket.getaddrinfo(
+            hostname,
+            None,
+            family=socket.AF_INET,
+            type=socket.SOCK_STREAM,
+        )
+    except socket.gaierror as exc:
+        raise ScanError(f"DNS resolution failed: {exc}") from exc
+
+    addresses = sorted({item[4][0] for item in answers})
+
+    if not addresses:
+        raise ScanError("The hostname did not resolve to an IPv4 address.")
+
+    parsed_addresses = [ipaddress.ip_address(item) for item in addresses]
+
+    # Fail closed if DNS returns any address outside public scope.
+    if any(not address.is_global for address in parsed_addresses):
+        raise ScanError(
+            "DNS returned a non-public address; the scan was blocked."
+        )
+
+    # Pin the scan to the exact IP that was checked.
+    return str(parsed_addresses[0])
+
+
+def scan_tcp_services(hostname):
+    """
+    Scan the top 20 TCP ports with lightweight service detection.
+    Requires explicit authorization from the operator.
+    """
+    nmap = shutil.which("nmap")
+    if not nmap:
+        raise ScanError("Nmap is not installed or is not on PATH.")
+
+    target_ip = resolve_public_target(hostname)
+
+    command = [
+        nmap,
+        "-n",
+        "-sT",
+        "-sV",
+        "--version-light",
+        "--top-ports", "20",
+        "-T2",
+        "--host-timeout", "120s",
+        "-oX", "-",
+        target_ip,
+    ]
+
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=150,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ScanError("Scan timed out after 150 seconds.") from exc
+    except OSError as exc:
+        raise ScanError(f"Could not start Nmap: {exc}") from exc
+
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or "Nmap returned an error."
+        raise ScanError(detail[:1000])
+
+    try:
+        root = ET.fromstring(completed.stdout)
+    except ET.ParseError as exc:
+        raise ScanError("Could not parse Nmap's XML output.") from exc
+
+    host = root.find("host")
+    if host is None:
+        raise ScanError("Nmap returned no host result.")
+
+    status = host.find("status")
+    if status is not None and status.get("state") != "up":
+        raise ScanError("The target did not respond as up.")
+
+    results = []
+
+    ports = host.find("ports")
+    if ports is not None:
+        for port in ports.findall("port"):
+            state = port.find("state")
+            if state is None or state.get("state") != "open":
+                continue
+
+            service = port.find("service")
+            results.append({
+                "port": port.get("portid", ""),
+                "protocol": port.get("protocol", ""),
+                "service": (
+                    service.get("name", "unknown")
+                    if service is not None else "unknown"
+                ),
+                "product": (
+                    service.get("product", "")
+                    if service is not None else ""
+                ),
+                "version": (
+                    service.get("version", "")
+                    if service is not None else ""
+                ),
+            })
+
+    return {
+        "target_ip": target_ip,
+        "open_ports": results,
+    }
